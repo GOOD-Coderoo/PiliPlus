@@ -1,22 +1,25 @@
 name: Upstream Update Watch
 
-# 每天北京时间 09:00 与 21:00 检查上游仓库是否有新版本。
-# 有更新时新建一个 issue 并指派给仓库所有者，由 GitHub 的指派通知
-# 自动发出一封提醒邮件——不再需要自己配置 SMTP。
+# 每天北京时间 09:00 与 21:00 检查上游仓库是否发布了新的正式版本。
+# 有新版本时新建一个 issue 并指派给仓库所有者，由 GitHub 的指派通知
+# 自动发出一封提醒邮件——不需要配置任何 SMTP secrets。
 #
 # 北京时间 = UTC+8，因此 cron 使用 01:00 与 13:00 UTC。
 # 注意：GitHub 的 schedule 在高峰期可能延迟数分钟到数十分钟，属于正常现象。
 #
-# 通知能收到的前提（在 github.com/settings/notifications 里检查）：
-#   1. 已开启 Email 通知；
-#   2. "Participating, @mentions and custom" 下勾选了 Email；
-#   3. 邮箱地址已验证。
+# 邮件能否收到，取决于 GitHub 账号的通知设置：
+#   github.com/settings/notifications → Email 已开启，且邮箱已验证。
 # 指派方是 github-actions[bot]，不是你本人，属于他人对你发起的指派，
 # 因此不会被「不通知自己的操作」规则挡掉。
+# 正文里刻意不 @ 同一个人：指派和提及会各发一封，同一秒收到两封邮件。
 #
-# 去重方式：把「上次已提醒的上游状态」记录在 upstream-watch-state 分支的
-# .upstream-watch-state.json 里，只有上游 release tag 或 main HEAD 变化时才提醒。
-# 不用 actions/cache，因为缓存 7 天不访问会被回收，会导致重复提醒。
+# 去重方式：查本仓库**所有状态**（含已关闭）的 issue，标题里含该上游版本号
+# 就视为提醒过。同一版本永不重复提醒，不依赖分支、缓存或外部状态。
+# 之前用 upstream-watch-state 分支存状态，会往 fork 推提交，导致上游页面
+# 出现「had recent pushes」黄条，现已弃用。
+#
+# 触发条件只看上游的正式 release（排除 draft / prerelease），
+# 上游只推普通 commit 而不发版时不会提醒。
 
 on:
     schedule:
@@ -26,13 +29,18 @@ on:
     workflow_dispatch:
         inputs:
             force_notify:
-                description: "强制发一次提醒（忽略去重，用于测试 issue 与邮件通知）"
+                description: "强制建一条测试提醒（忽略「是否为新版本」，用于验证 issue 与邮件通道）"
                 required: false
                 default: false
                 type: boolean
+            override_upstream:
+                description: "仅测试用：把上游版本强制设为这个 tag（如 9.9.9），走一遍建 issue 流程"
+                required: false
+                default: ""
+                type: string
 
 permissions:
-    contents: write
+    contents: read
     issues: write
 
 concurrency:
@@ -46,285 +54,207 @@ jobs:
         env:
             # 上游原仓库：本 fork 的上游来源
             UPSTREAM_REPO: bggRGjQaUbCoE/PiliPlus
-            # 本 fork 仓库：issue 建在这里，状态也记在这里
+            # 本 fork 仓库：issue 建在这里
             FORK_REPO: ${{ github.repository }}
             # 提醒 issue 的指派对象（仓库所有者）
             ASSIGNEE: ${{ github.repository_owner }}
-            # 记录上次提醒状态的分支
-            STATE_BRANCH: upstream-watch-state
-            STATE_PATH: .upstream-watch-state.json
+            # 所有步骤统一用这个 token 调 gh
+            GH_TOKEN: ${{ github.token }}
         steps:
-            - name: 拉取上游最新状态
+            - name: 取上游最新正式 release
               id: upstream
               env:
-                  UPSTREAM_TOKEN: ${{ secrets.UPSTREAM_TOKEN }}
+                  GH_TOKEN: ${{ github.token }}
+                  OVERRIDE: ${{ inputs.override_upstream }}
               run: |
                   set -euo pipefail
 
-                  AUTH=()
-                  if [ -n "${UPSTREAM_TOKEN:-}" ]; then
-                    AUTH=(-H "Authorization: Bearer ${UPSTREAM_TOKEN}")
+                  # 取上游最新正式 release，排除 draft 与 prerelease
+                  rel=$(gh api "repos/${UPSTREAM_REPO}/releases?per_page=30" \
+                    --jq '[.[] | select(.draft == false and .prerelease == false)]
+                          | sort_by(.published_at // .created_at)
+                          | last // {}')
+
+                  TAG=$(echo "$rel" | jq -r '.tag_name // ""')
+                  NAME=$(echo "$rel" | jq -r '.name // .tag_name // ""')
+                  URL=$(echo "$rel" | jq -r '.html_url // ""')
+                  PUBLISHED=$(echo "$rel" | jq -r '.published_at // .created_at // ""')
+                  BODY=$(echo "$rel" | jq -r '.body // ""')
+
+                  # 手动测试时可以覆盖上游版本，用于验证建 issue 与邮件通道
+                  if [ -n "${OVERRIDE:-}" ]; then
+                    echo "::notice::使用测试输入的上游版本：${OVERRIDE}"
+                    TAG="$OVERRIDE"
+                    NAME="$OVERRIDE"
+                    URL="https://github.com/${UPSTREAM_REPO}/releases/tag/${OVERRIDE}"
+                    BODY=""
                   fi
 
-                  api() {
-                    curl -fsSL --retry 3 --retry-delay 5 \
-                      -H "Accept: application/vnd.github+json" \
-                      -H "X-GitHub-Api-Version: 2022-11-28" \
-                      "${AUTH[@]}" "https://api.github.com/$1"
-                  }
+                  if [ -z "$TAG" ]; then
+                    echo "::error::未能获取上游 ${UPSTREAM_REPO} 的最新 release"
+                    exit 1
+                  fi
 
-                  # 1. 上游最新正式 release（跳过 draft / prerelease）
-                  releases=$(api "repos/${UPSTREAM_REPO}/releases?per_page=20")
-                  rel=$(echo "$releases" | jq -c '
-                    [ .[] | select(.draft == false and .prerelease == false) ]
-                    | sort_by(.published_at // .created_at)
-                    | last // {}
-                  ')
-
-                  REL_TAG=$(echo "$rel" | jq -r '.tag_name // ""')
-                  REL_NAME=$(echo "$rel" | jq -r '.name // .tag_name // ""')
-                  REL_URL=$(echo "$rel" | jq -r '.html_url // ""')
-                  REL_PUBLISHED=$(echo "$rel" | jq -r '.published_at // .created_at // ""')
-                  REL_BODY=$(echo "$rel" | jq -r '.body // ""')
-
-                  # 2. 上游 main 分支最新提交
-                  commit=$(api "repos/${UPSTREAM_REPO}/commits/main")
-                  SHA=$(echo "$commit" | jq -r '.sha // ""')
-                  SHA_SHORT=${SHA:0:9}
-                  SHA_MSG=$(echo "$commit" | jq -r '.commit.message // ""' | head -n 1)
-                  SHA_DATE=$(echo "$commit" | jq -r '.commit.committer.date // ""')
-
-                  # 3. 上游最近提交列表（用于 issue 正文）
-                  commits=$(api "repos/${UPSTREAM_REPO}/commits?sha=main&per_page=10")
-                  COMMIT_LIST=$(echo "$commits" | jq -r '
-                    .[] | "- [`\(.sha[0:9])`](\(.html_url)) \(.commit.message | split("\n")[0]) — \(.commit.author.name)"
-                  ')
-
-                  # 去重签名：release tag + main 最新 commit
-                  SIGNATURE="${REL_TAG}@${SHA}"
+                  echo "上游最新 release：${TAG}（${PUBLISHED:-未知}）"
 
                   {
-                    echo "rel_tag=${REL_TAG}"
-                    echo "rel_name=${REL_NAME}"
-                    echo "rel_url=${REL_URL}"
-                    echo "rel_published=${REL_PUBLISHED}"
-                    echo "sha=${SHA}"
-                    echo "sha_short=${SHA_SHORT}"
-                    echo "sha_msg=${SHA_MSG}"
-                    echo "sha_date=${SHA_DATE}"
-                    echo "signature=${SIGNATURE}"
+                    echo "tag=${TAG}"
+                    echo "name=${NAME}"
+                    echo "url=${URL}"
+                    echo "published=${PUBLISHED}"
                   } >> "$GITHUB_OUTPUT"
 
-                  # 多行内容单独输出
                   {
-                    echo "rel_body<<EOF_REL_BODY"
-                    echo "${REL_BODY}"
+                    echo "body<<EOF_REL_BODY"
+                    echo "${BODY}"
                     echo "EOF_REL_BODY"
                   } >> "$GITHUB_OUTPUT"
 
-                  {
-                    echo "commit_list<<EOF_COMMITS"
-                    echo "${COMMIT_LIST}"
-                    echo "EOF_COMMITS"
-                  } >> "$GITHUB_OUTPUT"
-
-                  echo "上游最新 release：${REL_TAG:-（无）}，main HEAD：${SHA_SHORT}"
-
-            - name: 读取上次已提醒的状态
-              id: state
+            - name: 查是否已提醒过该版本
+              id: existing
               env:
                   GH_TOKEN: ${{ github.token }}
-              run: |
-                  set -euo pipefail
-
-                  PREV=""
-                  FILE_SHA=""
-
-                  resp=$(gh api "repos/${FORK_REPO}/contents/${STATE_PATH}?ref=${STATE_BRANCH}" 2>/dev/null || true)
-                  if [ -n "$resp" ] && echo "$resp" | jq -e '.content' >/dev/null 2>&1; then
-                    PREV=$(echo "$resp" | jq -r '.content' | tr -d '\n' | base64 -d | jq -r '.signature // ""')
-                    FILE_SHA=$(echo "$resp" | jq -r '.sha // ""')
-                    echo "读取到历史状态文件"
-                  else
-                    echo "尚无历史状态（首次运行）"
-                  fi
-
-                  {
-                    echo "prev=${PREV}"
-                    echo "file_sha=${FILE_SHA}"
-                  } >> "$GITHUB_OUTPUT"
-
-                  echo "上次提醒：${PREV:-（无）}"
-
-            - name: 判断是否需要提醒
-              id: check
-              env:
-                  SIGNATURE: ${{ steps.upstream.outputs.signature }}
-                  PREV: ${{ steps.state.outputs.prev }}
+                  TAG: ${{ steps.upstream.outputs.tag }}
                   FORCE: ${{ inputs.force_notify }}
               run: |
                   set -euo pipefail
 
-                  echo "本次上游状态：${SIGNATURE}"
-
+                  # 强制测试不参与去重，每次都新建，便于重复验证邮件通道
                   if [ "${FORCE}" = "true" ]; then
-                    echo "should_notify=true" >> "$GITHUB_OUTPUT"
-                    echo "reason=手动强制提醒" >> "$GITHUB_OUTPUT"
-                  elif [ "${PREV}" = "${SIGNATURE}" ]; then
-                    echo "should_notify=false" >> "$GITHUB_OUTPUT"
-                    echo "reason=上游无变化，跳过" >> "$GITHUB_OUTPUT"
+                    echo "强制测试模式，跳过去重"
+                    echo "exists=false" >> "$GITHUB_OUTPUT"
+                    exit 0
+                  fi
+
+                  # 查所有状态（含已关闭）的 issue，标题里含该版本号即视为提醒过。
+                  #
+                  # 不能直接用 contains 做子串匹配：2.2.0 会命中 2.2.0.1，
+                  # 2.2.1 会命中 2.2.10，导致新版本被误判成「已提醒」而漏发。
+                  # 这里要求版本号前后不是数字或点，即按完整版本号匹配。
+                  COUNT=$(gh issue list --repo "$FORK_REPO" \
+                    --state all --limit 200 \
+                    --json number,title \
+                    | jq -r --arg t "$TAG" '
+                        [ .[]
+                          | select(.title | test("(^|[^0-9.])" + $t + "([^0-9.]|$)"))
+                        ] | length')
+
+                  echo "标题含完整版本号 ${TAG} 的 issue 数量：${COUNT}"
+
+                  if [ "$COUNT" -gt 0 ]; then
+                    echo "exists=true" >> "$GITHUB_OUTPUT"
                   else
-                    echo "should_notify=true" >> "$GITHUB_OUTPUT"
-                    echo "reason=检测到上游更新" >> "$GITHUB_OUTPUT"
+                    echo "exists=false" >> "$GITHUB_OUTPUT"
                   fi
 
             - name: 生成 issue 正文
-              if: steps.check.outputs.should_notify == 'true'
+              id: body
+              if: steps.existing.outputs.exists != 'true'
               env:
-                  REL_TAG: ${{ steps.upstream.outputs.rel_tag }}
-                  REL_NAME: ${{ steps.upstream.outputs.rel_name }}
-                  REL_URL: ${{ steps.upstream.outputs.rel_url }}
-                  REL_PUBLISHED: ${{ steps.upstream.outputs.rel_published }}
-                  REL_BODY: ${{ steps.upstream.outputs.rel_body }}
-                  SHA_SHORT: ${{ steps.upstream.outputs.sha_short }}
-                  SHA_MSG: ${{ steps.upstream.outputs.sha_msg }}
-                  SHA_DATE: ${{ steps.upstream.outputs.sha_date }}
-                  COMMIT_LIST: ${{ steps.upstream.outputs.commit_list }}
-                  REASON: ${{ steps.check.outputs.reason }}
+                  TAG: ${{ steps.upstream.outputs.tag }}
+                  NAME: ${{ steps.upstream.outputs.name }}
+                  URL: ${{ steps.upstream.outputs.url }}
+                  PUBLISHED: ${{ steps.upstream.outputs.published }}
+                  REL_BODY: ${{ steps.upstream.outputs.body }}
+                  FORCE: ${{ inputs.force_notify }}
                   RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
               run: |
                   set -euo pipefail
 
                   {
-                    echo "上游 [${UPSTREAM_REPO}](https://github.com/${UPSTREAM_REPO}) 有新更新，由 [上游更新监控](${RUN_URL}) 自动创建。"
+                    if [ "${FORCE}" = "true" ]; then
+                      echo "> **这是一条测试 Issue。** 由手动触发并勾选「强制建一条测试提醒」生成，"
+                      echo "> 用于验证「建 issue → 指派 → GitHub 发邮件」链路。"
+                      echo "> 验证完可直接删除，不影响定时任务。"
+                      echo ""
+                    fi
+                    echo "上游 [${UPSTREAM_REPO}](https://github.com/${UPSTREAM_REPO}) 发布了新版本，需要同步合并到本仓库。"
                     echo ""
                     echo "| 项目 | 内容 |"
                     echo "| --- | --- |"
-                    echo "| 触发原因 | ${REASON} |"
-                    echo "| 最新 release | \`${REL_TAG:-无}\` ${REL_NAME} |"
-                    echo "| 发布时间 | ${REL_PUBLISHED:-未知} |"
-                    echo "| main HEAD | [\`${SHA_SHORT}\`](https://github.com/${UPSTREAM_REPO}/commit/${SHA_SHORT}) |"
-                    echo "| HEAD 说明 | ${SHA_MSG} |"
-                    echo "| 提交时间 | ${SHA_DATE:-未知} |"
+                    echo "| 上游版本 | \`${TAG}\` ${NAME} |"
+                    echo "| 发布时间 | ${PUBLISHED:-未知} |"
                     echo ""
-                    echo "### 最近提交"
+                    echo "## 合并步骤"
                     echo ""
-                    echo "${COMMIT_LIST}"
+                    echo "在本地仓库执行："
+                    echo ""
+                    echo '```bash'
+                    echo "git fetch origin"
+                    echo "git merge origin/main        # 或按需合并上游 release 对应的提交"
+                    echo "git push origin main"
+                    echo '```'
+                    echo ""
+                    echo "推送后到 **Actions → Build → Run workflow** 出包，"
+                    echo "记得把 \`tag\` 填成新版本号，这样会先删同名旧 release 再重建。"
+                    echo ""
+                    echo "- [查看上游 release](${URL})"
+                    echo "- [对比 fork 与上游差异](https://github.com/${FORK_REPO}/compare/main...${UPSTREAM_REPO}:main)"
+                    echo "- [同步上游到 fork](https://github.com/${FORK_REPO}/compare/main...${UPSTREAM_REPO}:main?expand=1)"
                     echo ""
                     if [ -n "${REL_BODY}" ]; then
-                      echo "### Release 说明"
+                      echo "---"
+                      echo ""
+                      echo "### 上游本次更新说明"
                       echo ""
                       echo "${REL_BODY}"
                       echo ""
                     fi
                     echo "---"
                     echo ""
-                    echo "- [查看上游 release](${REL_URL:-https://github.com/${UPSTREAM_REPO}/releases})"
-                    echo "- [对比 fork 与上游差异](https://github.com/${FORK_REPO}/compare/main...${UPSTREAM_REPO}:main)"
-                    echo "- [同步上游到 fork](https://github.com/${FORK_REPO}/compare/main...${UPSTREAM_REPO}:main?expand=1)"
-                    echo ""
-                    echo "> 每份上游状态只提醒一次；同步完成后可直接关闭本 issue。"
+                    echo "> 本 issue 由 [上游更新监控](${RUN_URL}) 自动创建并指派。"
+                    echo "> 同一上游版本只会提醒一次（含已关闭的 issue 也会被算作已提醒），"
+                    echo "> 因此关闭或删除它都不会导致重复提醒。"
                   } > issue-body.md
 
                   echo "issue 正文已生成："
                   cat issue-body.md
 
-            - name: 创建并指派提醒 issue
+            - name: 创建提醒 issue 并指派
               id: notify
-              if: steps.check.outputs.should_notify == 'true'
+              if: steps.existing.outputs.exists != 'true'
               env:
                   GH_TOKEN: ${{ github.token }}
-                  REL_TAG: ${{ steps.upstream.outputs.rel_tag }}
-                  SHA_SHORT: ${{ steps.upstream.outputs.sha_short }}
+                  TAG: ${{ steps.upstream.outputs.tag }}
               run: |
                   set -euo pipefail
 
-                  TITLE="[上游更新] ${REL_TAG:-无版本} @ ${SHA_SHORT}"
+                  # 确保 label 存在（已存在时忽略报错）
+                  gh label create "upstream-update" --repo "$FORK_REPO" \
+                    --color "1d76db" --description "上游有新版本，需要同步" \
+                    >/dev/null 2>&1 || true
 
-                  # 已存在同标题的未关闭 issue 时复用，避免重复建单。
-                  # 按 label 筛选而非 --search，避免标题里的 [ ] @ 被当成搜索语法；
-                  # 标题通过 jq --arg 传入，避免在 $(...) 里嵌套引号导致语法错误。
-                  OPEN_ISSUES=$(gh issue list --repo "$FORK_REPO" \
-                    --state open --label "upstream-update" --limit 100 \
-                    --json number,title)
-                  EXISTING=$(echo "$OPEN_ISSUES" \
-                    | jq -r --arg t "$TITLE" '[.[] | select(.title == $t)][0].number // ""')
+                  TITLE="[上游更新] ${TAG}"
 
-                  if [ -n "$EXISTING" ]; then
-                    echo "复用已存在的 issue #${EXISTING}"
-                    gh issue comment "$EXISTING" --repo "$FORK_REPO" --body-file issue-body.md >/dev/null
-                    ISSUE_URL=$(gh issue view "$EXISTING" --repo "$FORK_REPO" --json url --jq '.url')
-                  else
-                    ISSUE_URL=$(gh issue create --repo "$FORK_REPO" \
-                      --title "$TITLE" \
-                      --body-file issue-body.md \
-                      --assignee "$ASSIGNEE" \
-                      --label "upstream-update" 2>/dev/null \
-                      || gh issue create --repo "$FORK_REPO" \
-                           --title "$TITLE" \
-                           --body-file issue-body.md \
-                           --assignee "$ASSIGNEE")
-                    echo "已创建 issue：${ISSUE_URL}"
-                  fi
+                  # 指派给仓库所有者：这是唯一的通知来源，GitHub 会发指派邮件。
+                  # 正文里不再 @ 同一个人，避免同一秒收到两封邮件。
+                  ISSUE_URL=$(gh issue create --repo "$FORK_REPO" \
+                    --title "$TITLE" \
+                    --body-file issue-body.md \
+                    --assignee "$ASSIGNEE" \
+                    --label "upstream-update")
 
+                  echo "已创建 issue：${ISSUE_URL}"
                   echo "issue_url=${ISSUE_URL}" >> "$GITHUB_OUTPUT"
 
-            - name: 保存本次已提醒状态
-              if: steps.check.outputs.should_notify == 'true' && steps.notify.outputs.issue_url != ''
+            - name: 该版本已提醒过，跳过
+              if: steps.existing.outputs.exists == 'true'
               env:
-                  GH_TOKEN: ${{ github.token }}
-                  SIGNATURE: ${{ steps.upstream.outputs.signature }}
-                  REL_TAG: ${{ steps.upstream.outputs.rel_tag }}
-                  REL_URL: ${{ steps.upstream.outputs.rel_url }}
-                  SHA: ${{ steps.upstream.outputs.sha }}
-                  FILE_SHA: ${{ steps.state.outputs.file_sha }}
-                  ISSUE_URL: ${{ steps.notify.outputs.issue_url }}
+                  TAG: ${{ steps.upstream.outputs.tag }}
               run: |
-                  set -euo pipefail
-
-                  # 首次运行时先创建状态分支
-                  if ! gh api "repos/${FORK_REPO}/git/ref/heads/${STATE_BRANCH}" >/dev/null 2>&1; then
-                    echo "创建状态分支：${STATE_BRANCH}"
-                    base=$(gh api "repos/${FORK_REPO}/git/ref/heads/main" --jq '.object.sha')
-                    gh api -X POST "repos/${FORK_REPO}/git/refs" \
-                      -f ref="refs/heads/${STATE_BRANCH}" \
-                      -f sha="$base" >/dev/null
-                    FILE_SHA=""
-                  fi
-
-                  payload=$(jq -n \
-                    --arg signature "$SIGNATURE" \
-                    --arg rel_tag "$REL_TAG" \
-                    --arg rel_url "$REL_URL" \
-                    --arg sha "$SHA" \
-                    --arg issue_url "$ISSUE_URL" \
-                    --arg notified_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-                    '{signature: $signature, release_tag: $rel_tag, release_url: $rel_url, main_sha: $sha, issue_url: $issue_url, notified_at: $notified_at}')
-
-                  content=$(printf '%s\n' "$payload" | base64 -w0)
-
-                  if [ -n "$FILE_SHA" ]; then
-                    gh api -X PUT "repos/${FORK_REPO}/contents/${STATE_PATH}" \
-                      -f message="chore(upstream-watch): 记录已提醒状态 ${SIGNATURE}" \
-                      -f content="$content" \
-                      -f branch="$STATE_BRANCH" \
-                      -f sha="$FILE_SHA" >/dev/null
-                  else
-                    gh api -X PUT "repos/${FORK_REPO}/contents/${STATE_PATH}" \
-                      -f message="chore(upstream-watch): 记录已提醒状态 ${SIGNATURE}" \
-                      -f content="$content" \
-                      -f branch="$STATE_BRANCH" >/dev/null
-                  fi
-
-                  echo "状态已保存：${SIGNATURE}"
+                  echo "版本 ${TAG} 已有提醒 issue，本次跳过"
+                  {
+                    echo "### 跳过：该版本已提醒过"
+                    echo ""
+                    echo "版本 \`${TAG}\` 已存在标题含该版本号的 issue（含已关闭），未重复创建。"
+                    echo "同一版本永不重复提醒。"
+                  } >> "$GITHUB_STEP_SUMMARY"
 
             - name: 汇总
               if: always()
               env:
-                  SHOULD_NOTIFY: ${{ steps.check.outputs.should_notify }}
-                  REASON: ${{ steps.check.outputs.reason }}
-                  REL_TAG: ${{ steps.upstream.outputs.rel_tag }}
-                  SHA_SHORT: ${{ steps.upstream.outputs.sha_short }}
+                  TAG: ${{ steps.upstream.outputs.tag }}
+                  EXISTS: ${{ steps.existing.outputs.exists }}
                   ISSUE_URL: ${{ steps.notify.outputs.issue_url }}
               run: |
                   {
@@ -332,9 +262,7 @@ jobs:
                     echo ""
                     echo "| 项目 | 值 |"
                     echo "| --- | --- |"
-                    echo "| 上游 release | \`${REL_TAG:-无}\` |"
-                    echo "| 上游 main HEAD | \`${SHA_SHORT}\` |"
-                    echo "| 是否创建提醒 | ${SHOULD_NOTIFY} |"
-                    echo "| 原因 | ${REASON} |"
+                    echo "| 上游 release | \`${TAG:-未知}\` |"
+                    echo "| 是否已提醒过 | ${EXISTS} |"
                     echo "| 提醒 issue | ${ISSUE_URL:-无} |"
                   } >> "$GITHUB_STEP_SUMMARY"
