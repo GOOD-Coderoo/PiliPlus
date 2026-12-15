@@ -252,8 +252,11 @@ jobs:
               run: |
                   echo "::warning::检测到上游更新，但未配置 MAIL_USERNAME / MAIL_PASSWORD / MAIL_TO，邮件未发送。"
 
+            # 只有邮件真正发出去了才记录状态。
+            # 否则「没配邮箱」时会把状态记成已提醒，等配好邮箱后
+            # 会因签名相同被判为「无变化」而永远不再发信。
             - name: 保存本次已提醒状态
-              if: steps.check.outputs.should_notify == 'true'
+              if: steps.check.outputs.should_notify == 'true' && env.MAIL_USERNAME != ''
               env:
                   GH_TOKEN: ${{ github.token }}
                   SIGNATURE: ${{ steps.upstream.outputs.signature }}
