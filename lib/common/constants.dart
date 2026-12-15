@@ -1,6 +1,14 @@
 abstract final class Constants {
   static const appName = 'PiliPlus';
-  static const sourceCodeUrl = 'https://github.com/bggRGjQaUbCoE/PiliPlus';
+
+  // 本 fork 仓库（应用内更新、源码与 issue 链接均指向这里）
+  static const forkOwner = 'GOOD-Coderoo';
+  static const forkRepo = 'PiliPlus';
+  static const sourceCodeUrl = 'https://github.com/$forkOwner/$forkRepo';
+
+  // 上游原仓库（仅供内部对照，应用内不再使用）
+  static const upstreamSourceCodeUrl =
+      'https://github.com/bggRGjQaUbCoE/PiliPlus';
 
   // 27eb53fc9058f8c3  移动端 Android
   // 4409e2ce8ffd12b8  HD版

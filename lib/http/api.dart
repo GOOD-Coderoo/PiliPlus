@@ -1,3 +1,4 @@
+import 'package:PiliPlus/common/constants.dart';
 import 'package:PiliPlus/http/constants.dart';
 
 abstract final class Api {
@@ -410,9 +411,9 @@ abstract final class Api {
   // 黑名单
   static const String blackList = '/x/relation/blacks';
 
-  // github 获取最新版
+  // github 获取最新版（指向本 fork 仓库，应用内更新只从 fork 的 release 下载）
   static const String latestApp =
-      'https://api.github.com/repos/bggRGjQaUbCoE/PiliPlus/releases';
+      'https://api.github.com/repos/${Constants.forkOwner}/${Constants.forkRepo}/releases';
 
   // 多少人在看
   // https://api.bilibili.com/x/player/online/total?aid=913663681&cid=1203559746&bvid=BV1MM4y1s7NZ&ts=56427838

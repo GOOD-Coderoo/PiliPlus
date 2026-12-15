@@ -1,0 +1,267 @@
+name: Upstream Update Watch
+
+# 每天北京时间 09:00 与 21:00 检查上游仓库是否有新版本，
+# 有更新时发一封提醒邮件；同一份上游状态只提醒一次，避免重复轰炸。
+#
+# 北京时间 = UTC+8，因此 cron 使用 01:00 与 13:00 UTC。
+# 注意：GitHub 的 schedule 在高峰期可能延迟数分钟到数十分钟，属于正常现象。
+#
+# 需要在仓库 Settings → Secrets and variables → Actions 中配置：
+#   MAIL_USERNAME   SMTP 登录账号（通常是邮箱地址）
+#   MAIL_PASSWORD   SMTP 授权码 / 应用专用密码（不是邮箱登录密码）
+#   MAIL_TO         收件人，多个用英文逗号分隔
+# 可选（Settings → Variables）：
+#   MAIL_SERVER     SMTP 服务器，默认 smtp.qq.com
+#   MAIL_PORT       SMTP 端口，默认 465
+#   MAIL_FROM       发件人显示，默认与 MAIL_USERNAME 相同
+# 可选（Secrets）：
+#   UPSTREAM_TOKEN  GitHub PAT，用于提高 API 速率上限（匿名每小时 60 次）
+
+on:
+    schedule:
+        - cron: "0 1 * * *"
+        - cron: "0 13 * * *"
+
+    workflow_dispatch:
+        inputs:
+            force_notify:
+                description: "强制发送提醒邮件（忽略去重，用于测试邮箱配置）"
+                required: false
+                default: false
+                type: boolean
+
+permissions:
+    contents: read
+
+concurrency:
+    group: upstream-watch
+    cancel-in-progress: false
+
+jobs:
+    watch:
+        name: Check upstream updates
+        runs-on: ubuntu-latest
+        env:
+            # 上游原仓库：本 fork 的上游来源
+            UPSTREAM_REPO: bggRGjQaUbCoE/PiliPlus
+            # 本 fork 仓库：邮件里给出对比链接
+            FORK_REPO: ${{ github.repository }}
+            # 邮箱配置（Secrets / Variables 未配置时为空字符串）
+            MAIL_USERNAME: ${{ secrets.MAIL_USERNAME }}
+            MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
+            MAIL_TO: ${{ secrets.MAIL_TO }}
+            MAIL_SERVER: ${{ vars.MAIL_SERVER || 'smtp.qq.com' }}
+            MAIL_PORT: ${{ vars.MAIL_PORT || '465' }}
+            MAIL_FROM: ${{ vars.MAIL_FROM || secrets.MAIL_USERNAME }}
+        steps:
+            - name: 拉取上游最新状态
+              id: upstream
+              env:
+                  UPSTREAM_TOKEN: ${{ secrets.UPSTREAM_TOKEN }}
+              run: |
+                  set -euo pipefail
+
+                  AUTH=()
+                  if [ -n "${UPSTREAM_TOKEN:-}" ]; then
+                    AUTH=(-H "Authorization: Bearer ${UPSTREAM_TOKEN}")
+                  fi
+
+                  api() {
+                    curl -fsSL --retry 3 --retry-delay 5 \
+                      -H "Accept: application/vnd.github+json" \
+                      -H "X-GitHub-Api-Version: 2022-11-28" \
+                      "${AUTH[@]}" "https://api.github.com/$1"
+                  }
+
+                  # 1. 上游最新正式 release（跳过 draft / prerelease）
+                  releases=$(api "repos/${UPSTREAM_REPO}/releases?per_page=20")
+                  rel=$(echo "$releases" | jq -c '
+                    [ .[] | select(.draft == false and .prerelease == false) ]
+                    | sort_by(.published_at // .created_at)
+                    | last // {}
+                  ')
+
+                  REL_TAG=$(echo "$rel" | jq -r '.tag_name // ""')
+                  REL_NAME=$(echo "$rel" | jq -r '.name // .tag_name // ""')
+                  REL_URL=$(echo "$rel" | jq -r '.html_url // ""')
+                  REL_PUBLISHED=$(echo "$rel" | jq -r '.published_at // .created_at // ""')
+                  REL_BODY=$(echo "$rel" | jq -r '.body // ""')
+
+                  # 2. 上游 main 分支最新提交
+                  commit=$(api "repos/${UPSTREAM_REPO}/commits/main")
+                  SHA=$(echo "$commit" | jq -r '.sha // ""')
+                  SHA_SHORT=${SHA:0:9}
+                  SHA_MSG=$(echo "$commit" | jq -r '.commit.message // ""' | head -n 1)
+                  SHA_DATE=$(echo "$commit" | jq -r '.commit.committer.date // ""')
+
+                  # 3. 上游最近提交列表（用于邮件正文）
+                  commits=$(api "repos/${UPSTREAM_REPO}/commits?sha=main&per_page=10")
+                  COMMIT_LIST=$(echo "$commits" | jq -r '
+                    .[] | "- [`\(.sha[0:9])`](\(.html_url)) \(.commit.message | split("\n")[0]) — \(.commit.author.name)"
+                  ')
+
+                  # 去重签名：release tag + main 最新 commit
+                  SIGNATURE="${REL_TAG}@${SHA}"
+                  SAFE_KEY=$(echo "${SIGNATURE}" | tr -c 'A-Za-z0-9._-' '-')
+
+                  {
+                    echo "rel_tag=${REL_TAG}"
+                    echo "rel_name=${REL_NAME}"
+                    echo "rel_url=${REL_URL}"
+                    echo "rel_published=${REL_PUBLISHED}"
+                    echo "sha=${SHA}"
+                    echo "sha_short=${SHA_SHORT}"
+                    echo "sha_msg=${SHA_MSG}"
+                    echo "sha_date=${SHA_DATE}"
+                    echo "signature=${SIGNATURE}"
+                    echo "safe_key=${SAFE_KEY}"
+                  } >> "$GITHUB_OUTPUT"
+
+                  # 多行内容单独输出
+                  {
+                    echo "rel_body<<EOF_REL_BODY"
+                    echo "${REL_BODY}"
+                    echo "EOF_REL_BODY"
+                  } >> "$GITHUB_OUTPUT"
+
+                  {
+                    echo "commit_list<<EOF_COMMITS"
+                    echo "${COMMIT_LIST}"
+                    echo "EOF_COMMITS"
+                  } >> "$GITHUB_OUTPUT"
+
+                  echo "上游最新 release：${REL_TAG:-（无）}，main HEAD：${SHA_SHORT}"
+
+            - name: 恢复上次已提醒的状态
+              id: state
+              uses: actions/cache/restore@v4
+              with:
+                  path: .upstream-watch-state
+                  key: upstream-watch-${{ steps.upstream.outputs.safe_key }}
+                  restore-keys: |
+                      upstream-watch-
+
+            - name: 判断是否需要提醒
+              id: check
+              env:
+                  SIGNATURE: ${{ steps.upstream.outputs.signature }}
+                  FORCE: ${{ inputs.force_notify }}
+              run: |
+                  set -euo pipefail
+
+                  PREV=""
+                  if [ -f .upstream-watch-state/last.txt ]; then
+                    PREV=$(cat .upstream-watch-state/last.txt)
+                  fi
+
+                  echo "上次提醒状态：${PREV:-（无）}"
+                  echo "本次上游状态：${SIGNATURE}"
+
+                  if [ "${FORCE}" = "true" ]; then
+                    echo "should_notify=true" >> "$GITHUB_OUTPUT"
+                    echo "reason=手动强制提醒" >> "$GITHUB_OUTPUT"
+                  elif [ "${PREV}" = "${SIGNATURE}" ]; then
+                    echo "should_notify=false" >> "$GITHUB_OUTPUT"
+                    echo "reason=上游无变化，跳过" >> "$GITHUB_OUTPUT"
+                  else
+                    echo "should_notify=true" >> "$GITHUB_OUTPUT"
+                    echo "reason=检测到上游更新" >> "$GITHUB_OUTPUT"
+                  fi
+
+                  mkdir -p .upstream-watch-state
+                  printf '%s' "${SIGNATURE}" > .upstream-watch-state/last.txt
+
+            - name: 生成邮件正文
+              if: steps.check.outputs.should_notify == 'true'
+              env:
+                  REL_TAG: ${{ steps.upstream.outputs.rel_tag }}
+                  REL_NAME: ${{ steps.upstream.outputs.rel_name }}
+                  REL_URL: ${{ steps.upstream.outputs.rel_url }}
+                  REL_PUBLISHED: ${{ steps.upstream.outputs.rel_published }}
+                  REL_BODY: ${{ steps.upstream.outputs.rel_body }}
+                  SHA_SHORT: ${{ steps.upstream.outputs.sha_short }}
+                  SHA_MSG: ${{ steps.upstream.outputs.sha_msg }}
+                  SHA_DATE: ${{ steps.upstream.outputs.sha_date }}
+                  COMMIT_LIST: ${{ steps.upstream.outputs.commit_list }}
+                  REASON: ${{ steps.check.outputs.reason }}
+              run: |
+                  set -euo pipefail
+
+                  {
+                    echo "## 上游 ${UPSTREAM_REPO} 有新更新"
+                    echo ""
+                    echo "- 触发原因：${REASON}"
+                    echo "- 最新 release：\`${REL_TAG:-无}\` ${REL_NAME}"
+                    echo "- 发布时间：${REL_PUBLISHED:-未知}"
+                    echo "- main HEAD：[\`${SHA_SHORT}\`](https://github.com/${UPSTREAM_REPO}/commit/${SHA_SHORT}) ${SHA_MSG}"
+                    echo "- 提交时间：${SHA_DATE:-未知}"
+                    echo ""
+                    echo "### 最近提交"
+                    echo ""
+                    echo "${COMMIT_LIST}"
+                    echo ""
+                    if [ -n "${REL_BODY}" ]; then
+                      echo "### Release 说明"
+                      echo ""
+                      echo "${REL_BODY}"
+                      echo ""
+                    fi
+                    echo "---"
+                    echo ""
+                    echo "- [查看上游 release](${REL_URL:-https://github.com/${UPSTREAM_REPO}/releases})"
+                    echo "- [对比 fork 与上游差异](https://github.com/${FORK_REPO}/compare/main...${UPSTREAM_REPO}:main)"
+                    echo "- [同步上游到 fork](https://github.com/${FORK_REPO}/compare/main...${UPSTREAM_REPO}:main?expand=1)"
+                    echo ""
+                    echo "> 本邮件由 GitHub Actions 自动发送，每份上游状态只提醒一次。"
+                  } > mail-body.md
+
+                  echo "邮件正文已生成："
+                  cat mail-body.md
+
+            - name: 发送提醒邮件
+              if: steps.check.outputs.should_notify == 'true' && env.MAIL_USERNAME != ''
+              uses: dawidd6/action-send-mail@v24
+              with:
+                  server_address: ${{ env.MAIL_SERVER }}
+                  server_port: ${{ env.MAIL_PORT }}
+                  secure: true
+                  username: ${{ env.MAIL_USERNAME }}
+                  password: ${{ env.MAIL_PASSWORD }}
+                  subject: "[PiliPlus] 上游有新更新 ${{ steps.upstream.outputs.rel_tag }} @ ${{ steps.upstream.outputs.sha_short }}"
+                  to: ${{ env.MAIL_TO }}
+                  from: ${{ env.MAIL_FROM }}
+                  body: file://mail-body.md
+                  convert_markdown: true
+
+            - name: 保存本次已提醒状态
+              if: steps.check.outputs.should_notify == 'true'
+              # 同一签名重复触发（如强制提醒）时 key 已存在，保存会失败，不影响主流程
+              continue-on-error: true
+              uses: actions/cache/save@v4
+              with:
+                  path: .upstream-watch-state
+                  key: upstream-watch-${{ steps.upstream.outputs.safe_key }}
+
+            - name: 未配置邮箱时提示
+              if: steps.check.outputs.should_notify == 'true' && env.MAIL_USERNAME == ''
+              run: |
+                  echo "::warning::检测到上游更新，但未配置 MAIL_USERNAME / MAIL_PASSWORD / MAIL_TO，邮件未发送。"
+
+            - name: 汇总
+              if: always()
+              env:
+                  SHOULD_NOTIFY: ${{ steps.check.outputs.should_notify }}
+                  REASON: ${{ steps.check.outputs.reason }}
+                  REL_TAG: ${{ steps.upstream.outputs.rel_tag }}
+                  SHA_SHORT: ${{ steps.upstream.outputs.sha_short }}
+              run: |
+                  {
+                    echo "### 上游更新检查"
+                    echo ""
+                    echo "| 项目 | 值 |"
+                    echo "| --- | --- |"
+                    echo "| 上游 release | \`${REL_TAG:-无}\` |"
+                    echo "| 上游 main HEAD | \`${SHA_SHORT}\` |"
+                    echo "| 是否发送提醒 | ${SHOULD_NOTIFY} |"
+                    echo "| 原因 | ${REASON} |"
+                  } >> "$GITHUB_STEP_SUMMARY"

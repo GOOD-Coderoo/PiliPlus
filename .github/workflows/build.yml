@@ -48,8 +48,42 @@ on:
                 type: string
 
 jobs:
+    # 指定 tag 重新构建前，先删掉同名的旧 release 与 tag，
+    # 避免 softprops/action-gh-release 往旧 release 上追加资源造成冲突。
+    # 未指定 tag（空字符串）时整个任务跳过，不影响正常构建。
+    cleanup:
+        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '' }}
+        name: Delete existing release
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+        steps:
+            - name: 删除同名 release 与 tag
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  TAG: ${{ github.event.inputs.tag }}
+                  REPO: ${{ github.repository }}
+              run: |
+                  set -euo pipefail
+
+                  if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+                    echo "删除已存在的 release: $TAG"
+                    gh release delete "$TAG" --repo "$REPO" --yes --cleanup-tag
+                  else
+                    echo "release 不存在，跳过: $TAG"
+                  fi
+
+                  # --cleanup-tag 已删除远端 tag；这里再兜底删一次残留
+                  if gh api "repos/$REPO/git/refs/tags/$TAG" >/dev/null 2>&1; then
+                    echo "删除残留 tag: $TAG"
+                    gh api -X DELETE "repos/$REPO/git/refs/tags/$TAG"
+                  fi
+
+                  echo "清理完成"
+
     android:
-        if: ${{ (github.event_name == 'pull_request' && github.repository == 'bggRGjQaUbCoE/PiliPlus') || github.event.inputs.build_android == 'true' }}
+        needs: [cleanup]
+        if: ${{ always() && ((github.event_name == 'pull_request' && github.repository == 'bggRGjQaUbCoE/PiliPlus') || github.event.inputs.build_android == 'true') }}
         name: Release Android
         runs-on: ubuntu-latest
         permissions: write-all
@@ -145,28 +179,32 @@ jobs:
                   path: PiliPlus_android_*_x86_64.apk
 
     ios:
-        if: ${{ (github.event_name == 'pull_request' && github.repository == 'bggRGjQaUbCoE/PiliPlus') || github.event.inputs.build_ios == 'true' }}
+        needs: [cleanup]
+        if: ${{ always() && ((github.event_name == 'pull_request' && github.repository == 'bggRGjQaUbCoE/PiliPlus') || github.event.inputs.build_ios == 'true') }}
         uses: ./.github/workflows/ios.yml
         permissions: write-all
         with:
             tag: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
 
     mac:
-        if: ${{ github.event.inputs.build_mac == 'true' }}
+        needs: [cleanup]
+        if: ${{ always() && github.event.inputs.build_mac == 'true' }}
         uses: ./.github/workflows/mac.yml
         permissions: write-all
         with:
             tag: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
 
     win_x64:
-        if: ${{ (github.event_name == 'pull_request' && github.repository == 'bggRGjQaUbCoE/PiliPlus') || github.event.inputs.build_win_x64 == 'true' }}
+        needs: [cleanup]
+        if: ${{ always() && ((github.event_name == 'pull_request' && github.repository == 'bggRGjQaUbCoE/PiliPlus') || github.event.inputs.build_win_x64 == 'true') }}
         uses: ./.github/workflows/win_x64.yml
         permissions: write-all
         with:
             tag: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
 
     linux_x64:
-        if: ${{ github.event.inputs.build_linux_x64 == 'true' }}
+        needs: [cleanup]
+        if: ${{ always() && github.event.inputs.build_linux_x64 == 'true' }}
         uses: ./.github/workflows/linux_x64.yml
         permissions: write-all
         with:
