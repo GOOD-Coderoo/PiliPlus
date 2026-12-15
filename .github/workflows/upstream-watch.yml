@@ -1,16 +1,20 @@
 name: Upstream Update Watch
 
 # 每天北京时间 09:00 与 21:00 检查上游仓库是否有新版本，
-# 有更新时发一封提醒邮件；同一份上游状态只提醒一次，避免重复轰炸。
+# 有更新时发一封提醒邮件。
 #
 # 北京时间 = UTC+8，因此 cron 使用 01:00 与 13:00 UTC。
 # 注意：GitHub 的 schedule 在高峰期可能延迟数分钟到数十分钟，属于正常现象。
+#
+# 去重方式：把「上次已提醒的上游状态」记录在 upstream-watch-state 分支的
+# .upstream-watch-state.json 里，只有上游 release tag 或 main HEAD 变化时才发信。
+# 不用 actions/cache，因为缓存 7 天不访问会被回收，会导致重复提醒。
 #
 # 需要在仓库 Settings → Secrets and variables → Actions 中配置：
 #   MAIL_USERNAME   SMTP 登录账号（通常是邮箱地址）
 #   MAIL_PASSWORD   SMTP 授权码 / 应用专用密码（不是邮箱登录密码）
 #   MAIL_TO         收件人，多个用英文逗号分隔
-# 可选（Settings → Variables）：
+# 可选（Variables）：
 #   MAIL_SERVER     SMTP 服务器，默认 smtp.qq.com
 #   MAIL_PORT       SMTP 端口，默认 465
 #   MAIL_FROM       发件人显示，默认与 MAIL_USERNAME 相同
@@ -31,7 +35,7 @@ on:
                 type: boolean
 
 permissions:
-    contents: read
+    contents: write
 
 concurrency:
     group: upstream-watch
@@ -44,9 +48,12 @@ jobs:
         env:
             # 上游原仓库：本 fork 的上游来源
             UPSTREAM_REPO: bggRGjQaUbCoE/PiliPlus
-            # 本 fork 仓库：邮件里给出对比链接
+            # 本 fork 仓库：邮件里给出对比链接，状态也记在这里
             FORK_REPO: ${{ github.repository }}
-            # 邮箱配置（Secrets / Variables 未配置时为空字符串）
+            # 记录上次提醒状态的分支
+            STATE_BRANCH: upstream-watch-state
+            STATE_PATH: .upstream-watch-state.json
+            # 邮箱配置（未配置时为空字符串）
             MAIL_USERNAME: ${{ secrets.MAIL_USERNAME }}
             MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
             MAIL_TO: ${{ secrets.MAIL_TO }}
@@ -102,7 +109,6 @@ jobs:
 
                   # 去重签名：release tag + main 最新 commit
                   SIGNATURE="${REL_TAG}@${SHA}"
-                  SAFE_KEY=$(echo "${SIGNATURE}" | tr -c 'A-Za-z0-9._-' '-')
 
                   {
                     echo "rel_tag=${REL_TAG}"
@@ -114,7 +120,6 @@ jobs:
                     echo "sha_msg=${SHA_MSG}"
                     echo "sha_date=${SHA_DATE}"
                     echo "signature=${SIGNATURE}"
-                    echo "safe_key=${SAFE_KEY}"
                   } >> "$GITHUB_OUTPUT"
 
                   # 多行内容单独输出
@@ -132,29 +137,41 @@ jobs:
 
                   echo "上游最新 release：${REL_TAG:-（无）}，main HEAD：${SHA_SHORT}"
 
-            - name: 恢复上次已提醒的状态
+            - name: 读取上次已提醒的状态
               id: state
-              uses: actions/cache/restore@v4
-              with:
-                  path: .upstream-watch-state
-                  key: upstream-watch-${{ steps.upstream.outputs.safe_key }}
-                  restore-keys: |
-                      upstream-watch-
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  set -euo pipefail
+
+                  PREV=""
+                  FILE_SHA=""
+
+                  resp=$(gh api "repos/${FORK_REPO}/contents/${STATE_PATH}?ref=${STATE_BRANCH}" 2>/dev/null || true)
+                  if [ -n "$resp" ] && echo "$resp" | jq -e '.content' >/dev/null 2>&1; then
+                    PREV=$(echo "$resp" | jq -r '.content' | tr -d '\n' | base64 -d | jq -r '.signature // ""')
+                    FILE_SHA=$(echo "$resp" | jq -r '.sha // ""')
+                    echo "读取到历史状态文件"
+                  else
+                    echo "尚无历史状态（首次运行）"
+                  fi
+
+                  {
+                    echo "prev=${PREV}"
+                    echo "file_sha=${FILE_SHA}"
+                  } >> "$GITHUB_OUTPUT"
+
+                  echo "上次提醒：${PREV:-（无）}"
 
             - name: 判断是否需要提醒
               id: check
               env:
                   SIGNATURE: ${{ steps.upstream.outputs.signature }}
+                  PREV: ${{ steps.state.outputs.prev }}
                   FORCE: ${{ inputs.force_notify }}
               run: |
                   set -euo pipefail
 
-                  PREV=""
-                  if [ -f .upstream-watch-state/last.txt ]; then
-                    PREV=$(cat .upstream-watch-state/last.txt)
-                  fi
-
-                  echo "上次提醒状态：${PREV:-（无）}"
                   echo "本次上游状态：${SIGNATURE}"
 
                   if [ "${FORCE}" = "true" ]; then
@@ -167,9 +184,6 @@ jobs:
                     echo "should_notify=true" >> "$GITHUB_OUTPUT"
                     echo "reason=检测到上游更新" >> "$GITHUB_OUTPUT"
                   fi
-
-                  mkdir -p .upstream-watch-state
-                  printf '%s' "${SIGNATURE}" > .upstream-watch-state/last.txt
 
             - name: 生成邮件正文
               if: steps.check.outputs.should_notify == 'true'
@@ -233,19 +247,57 @@ jobs:
                   body: file://mail-body.md
                   convert_markdown: true
 
-            - name: 保存本次已提醒状态
-              if: steps.check.outputs.should_notify == 'true'
-              # 同一签名重复触发（如强制提醒）时 key 已存在，保存会失败，不影响主流程
-              continue-on-error: true
-              uses: actions/cache/save@v4
-              with:
-                  path: .upstream-watch-state
-                  key: upstream-watch-${{ steps.upstream.outputs.safe_key }}
-
             - name: 未配置邮箱时提示
               if: steps.check.outputs.should_notify == 'true' && env.MAIL_USERNAME == ''
               run: |
                   echo "::warning::检测到上游更新，但未配置 MAIL_USERNAME / MAIL_PASSWORD / MAIL_TO，邮件未发送。"
+
+            - name: 保存本次已提醒状态
+              if: steps.check.outputs.should_notify == 'true'
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  SIGNATURE: ${{ steps.upstream.outputs.signature }}
+                  REL_TAG: ${{ steps.upstream.outputs.rel_tag }}
+                  REL_URL: ${{ steps.upstream.outputs.rel_url }}
+                  SHA: ${{ steps.upstream.outputs.sha }}
+                  FILE_SHA: ${{ steps.state.outputs.file_sha }}
+              run: |
+                  set -euo pipefail
+
+                  # 首次运行时先创建状态分支
+                  if ! gh api "repos/${FORK_REPO}/git/ref/heads/${STATE_BRANCH}" >/dev/null 2>&1; then
+                    echo "创建状态分支：${STATE_BRANCH}"
+                    base=$(gh api "repos/${FORK_REPO}/git/ref/heads/main" --jq '.object.sha')
+                    gh api -X POST "repos/${FORK_REPO}/git/refs" \
+                      -f ref="refs/heads/${STATE_BRANCH}" \
+                      -f sha="$base" >/dev/null
+                    FILE_SHA=""
+                  fi
+
+                  payload=$(jq -n \
+                    --arg signature "$SIGNATURE" \
+                    --arg rel_tag "$REL_TAG" \
+                    --arg rel_url "$REL_URL" \
+                    --arg sha "$SHA" \
+                    --arg checked_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                    '{signature: $signature, release_tag: $rel_tag, release_url: $rel_url, main_sha: $sha, notified_at: $checked_at}')
+
+                  content=$(printf '%s\n' "$payload" | base64 -w0)
+
+                  if [ -n "$FILE_SHA" ]; then
+                    gh api -X PUT "repos/${FORK_REPO}/contents/${STATE_PATH}" \
+                      -f message="chore(upstream-watch): 记录已提醒状态 ${SIGNATURE}" \
+                      -f content="$content" \
+                      -f branch="$STATE_BRANCH" \
+                      -f sha="$FILE_SHA" >/dev/null
+                  else
+                    gh api -X PUT "repos/${FORK_REPO}/contents/${STATE_PATH}" \
+                      -f message="chore(upstream-watch): 记录已提醒状态 ${SIGNATURE}" \
+                      -f content="$content" \
+                      -f branch="$STATE_BRANCH" >/dev/null
+                  fi
+
+                  echo "状态已保存：${SIGNATURE}"
 
             - name: 汇总
               if: always()
