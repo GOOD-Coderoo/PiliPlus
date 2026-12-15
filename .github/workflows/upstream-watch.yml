@@ -1,25 +1,22 @@
 name: Upstream Update Watch
 
-# 每天北京时间 09:00 与 21:00 检查上游仓库是否有新版本，
-# 有更新时发一封提醒邮件。
+# 每天北京时间 09:00 与 21:00 检查上游仓库是否有新版本。
+# 有更新时新建一个 issue 并指派给仓库所有者，由 GitHub 的指派通知
+# 自动发出一封提醒邮件——不再需要自己配置 SMTP。
 #
 # 北京时间 = UTC+8，因此 cron 使用 01:00 与 13:00 UTC。
 # 注意：GitHub 的 schedule 在高峰期可能延迟数分钟到数十分钟，属于正常现象。
 #
-# 去重方式：把「上次已提醒的上游状态」记录在 upstream-watch-state 分支的
-# .upstream-watch-state.json 里，只有上游 release tag 或 main HEAD 变化时才发信。
-# 不用 actions/cache，因为缓存 7 天不访问会被回收，会导致重复提醒。
+# 通知能收到的前提（在 github.com/settings/notifications 里检查）：
+#   1. 已开启 Email 通知；
+#   2. "Participating, @mentions and custom" 下勾选了 Email；
+#   3. 邮箱地址已验证。
+# 指派方是 github-actions[bot]，不是你本人，属于他人对你发起的指派，
+# 因此不会被「不通知自己的操作」规则挡掉。
 #
-# 需要在仓库 Settings → Secrets and variables → Actions 中配置：
-#   MAIL_USERNAME   SMTP 登录账号（通常是邮箱地址）
-#   MAIL_PASSWORD   SMTP 授权码 / 应用专用密码（不是邮箱登录密码）
-#   MAIL_TO         收件人，多个用英文逗号分隔
-# 可选（Variables）：
-#   MAIL_SERVER     SMTP 服务器，默认 smtp.qq.com
-#   MAIL_PORT       SMTP 端口，默认 465
-#   MAIL_FROM       发件人显示，默认与 MAIL_USERNAME 相同
-# 可选（Secrets）：
-#   UPSTREAM_TOKEN  GitHub PAT，用于提高 API 速率上限（匿名每小时 60 次）
+# 去重方式：把「上次已提醒的上游状态」记录在 upstream-watch-state 分支的
+# .upstream-watch-state.json 里，只有上游 release tag 或 main HEAD 变化时才提醒。
+# 不用 actions/cache，因为缓存 7 天不访问会被回收，会导致重复提醒。
 
 on:
     schedule:
@@ -29,13 +26,14 @@ on:
     workflow_dispatch:
         inputs:
             force_notify:
-                description: "强制发送提醒邮件（忽略去重，用于测试邮箱配置）"
+                description: "强制发一次提醒（忽略去重，用于测试 issue 与邮件通知）"
                 required: false
                 default: false
                 type: boolean
 
 permissions:
     contents: write
+    issues: write
 
 concurrency:
     group: upstream-watch
@@ -48,18 +46,13 @@ jobs:
         env:
             # 上游原仓库：本 fork 的上游来源
             UPSTREAM_REPO: bggRGjQaUbCoE/PiliPlus
-            # 本 fork 仓库：邮件里给出对比链接，状态也记在这里
+            # 本 fork 仓库：issue 建在这里，状态也记在这里
             FORK_REPO: ${{ github.repository }}
+            # 提醒 issue 的指派对象（仓库所有者）
+            ASSIGNEE: ${{ github.repository_owner }}
             # 记录上次提醒状态的分支
             STATE_BRANCH: upstream-watch-state
             STATE_PATH: .upstream-watch-state.json
-            # 邮箱配置（未配置时为空字符串）
-            MAIL_USERNAME: ${{ secrets.MAIL_USERNAME }}
-            MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
-            MAIL_TO: ${{ secrets.MAIL_TO }}
-            MAIL_SERVER: ${{ vars.MAIL_SERVER || 'smtp.qq.com' }}
-            MAIL_PORT: ${{ vars.MAIL_PORT || '465' }}
-            MAIL_FROM: ${{ vars.MAIL_FROM || secrets.MAIL_USERNAME }}
         steps:
             - name: 拉取上游最新状态
               id: upstream
@@ -101,7 +94,7 @@ jobs:
                   SHA_MSG=$(echo "$commit" | jq -r '.commit.message // ""' | head -n 1)
                   SHA_DATE=$(echo "$commit" | jq -r '.commit.committer.date // ""')
 
-                  # 3. 上游最近提交列表（用于邮件正文）
+                  # 3. 上游最近提交列表（用于 issue 正文）
                   commits=$(api "repos/${UPSTREAM_REPO}/commits?sha=main&per_page=10")
                   COMMIT_LIST=$(echo "$commits" | jq -r '
                     .[] | "- [`\(.sha[0:9])`](\(.html_url)) \(.commit.message | split("\n")[0]) — \(.commit.author.name)"
@@ -185,7 +178,7 @@ jobs:
                     echo "reason=检测到上游更新" >> "$GITHUB_OUTPUT"
                   fi
 
-            - name: 生成邮件正文
+            - name: 生成 issue 正文
               if: steps.check.outputs.should_notify == 'true'
               env:
                   REL_TAG: ${{ steps.upstream.outputs.rel_tag }}
@@ -198,17 +191,21 @@ jobs:
                   SHA_DATE: ${{ steps.upstream.outputs.sha_date }}
                   COMMIT_LIST: ${{ steps.upstream.outputs.commit_list }}
                   REASON: ${{ steps.check.outputs.reason }}
+                  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
               run: |
                   set -euo pipefail
 
                   {
-                    echo "## 上游 ${UPSTREAM_REPO} 有新更新"
+                    echo "上游 [${UPSTREAM_REPO}](https://github.com/${UPSTREAM_REPO}) 有新更新，由 [上游更新监控](${RUN_URL}) 自动创建。"
                     echo ""
-                    echo "- 触发原因：${REASON}"
-                    echo "- 最新 release：\`${REL_TAG:-无}\` ${REL_NAME}"
-                    echo "- 发布时间：${REL_PUBLISHED:-未知}"
-                    echo "- main HEAD：[\`${SHA_SHORT}\`](https://github.com/${UPSTREAM_REPO}/commit/${SHA_SHORT}) ${SHA_MSG}"
-                    echo "- 提交时间：${SHA_DATE:-未知}"
+                    echo "| 项目 | 内容 |"
+                    echo "| --- | --- |"
+                    echo "| 触发原因 | ${REASON} |"
+                    echo "| 最新 release | \`${REL_TAG:-无}\` ${REL_NAME} |"
+                    echo "| 发布时间 | ${REL_PUBLISHED:-未知} |"
+                    echo "| main HEAD | [\`${SHA_SHORT}\`](https://github.com/${UPSTREAM_REPO}/commit/${SHA_SHORT}) |"
+                    echo "| HEAD 说明 | ${SHA_MSG} |"
+                    echo "| 提交时间 | ${SHA_DATE:-未知} |"
                     echo ""
                     echo "### 最近提交"
                     echo ""
@@ -226,37 +223,54 @@ jobs:
                     echo "- [对比 fork 与上游差异](https://github.com/${FORK_REPO}/compare/main...${UPSTREAM_REPO}:main)"
                     echo "- [同步上游到 fork](https://github.com/${FORK_REPO}/compare/main...${UPSTREAM_REPO}:main?expand=1)"
                     echo ""
-                    echo "> 本邮件由 GitHub Actions 自动发送，每份上游状态只提醒一次。"
-                  } > mail-body.md
+                    echo "> 每份上游状态只提醒一次；同步完成后可直接关闭本 issue。"
+                  } > issue-body.md
 
-                  echo "邮件正文已生成："
-                  cat mail-body.md
+                  echo "issue 正文已生成："
+                  cat issue-body.md
 
-            - name: 发送提醒邮件
-              if: steps.check.outputs.should_notify == 'true' && env.MAIL_USERNAME != ''
-              uses: dawidd6/action-send-mail@v24
-              with:
-                  server_address: ${{ env.MAIL_SERVER }}
-                  server_port: ${{ env.MAIL_PORT }}
-                  secure: true
-                  username: ${{ env.MAIL_USERNAME }}
-                  password: ${{ env.MAIL_PASSWORD }}
-                  subject: "[PiliPlus] 上游有新更新 ${{ steps.upstream.outputs.rel_tag }} @ ${{ steps.upstream.outputs.sha_short }}"
-                  to: ${{ env.MAIL_TO }}
-                  from: ${{ env.MAIL_FROM }}
-                  body: file://mail-body.md
-                  convert_markdown: true
-
-            - name: 未配置邮箱时提示
-              if: steps.check.outputs.should_notify == 'true' && env.MAIL_USERNAME == ''
+            - name: 创建并指派提醒 issue
+              id: notify
+              if: steps.check.outputs.should_notify == 'true'
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  REL_TAG: ${{ steps.upstream.outputs.rel_tag }}
+                  SHA_SHORT: ${{ steps.upstream.outputs.sha_short }}
               run: |
-                  echo "::warning::检测到上游更新，但未配置 MAIL_USERNAME / MAIL_PASSWORD / MAIL_TO，邮件未发送。"
+                  set -euo pipefail
 
-            # 只有邮件真正发出去了才记录状态。
-            # 否则「没配邮箱」时会把状态记成已提醒，等配好邮箱后
-            # 会因签名相同被判为「无变化」而永远不再发信。
+                  TITLE="[上游更新] ${REL_TAG:-无版本} @ ${SHA_SHORT}"
+
+                  # 已存在同标题的未关闭 issue 时复用，避免重复建单。
+                  # 按 label 筛选而非 --search，避免标题里的 [ ] @ 被当成搜索语法；
+                  # 标题通过 jq --arg 传入，避免在 $(...) 里嵌套引号导致语法错误。
+                  OPEN_ISSUES=$(gh issue list --repo "$FORK_REPO" \
+                    --state open --label "upstream-update" --limit 100 \
+                    --json number,title)
+                  EXISTING=$(echo "$OPEN_ISSUES" \
+                    | jq -r --arg t "$TITLE" '[.[] | select(.title == $t)][0].number // ""')
+
+                  if [ -n "$EXISTING" ]; then
+                    echo "复用已存在的 issue #${EXISTING}"
+                    gh issue comment "$EXISTING" --repo "$FORK_REPO" --body-file issue-body.md >/dev/null
+                    ISSUE_URL=$(gh issue view "$EXISTING" --repo "$FORK_REPO" --json url --jq '.url')
+                  else
+                    ISSUE_URL=$(gh issue create --repo "$FORK_REPO" \
+                      --title "$TITLE" \
+                      --body-file issue-body.md \
+                      --assignee "$ASSIGNEE" \
+                      --label "upstream-update" 2>/dev/null \
+                      || gh issue create --repo "$FORK_REPO" \
+                           --title "$TITLE" \
+                           --body-file issue-body.md \
+                           --assignee "$ASSIGNEE")
+                    echo "已创建 issue：${ISSUE_URL}"
+                  fi
+
+                  echo "issue_url=${ISSUE_URL}" >> "$GITHUB_OUTPUT"
+
             - name: 保存本次已提醒状态
-              if: steps.check.outputs.should_notify == 'true' && env.MAIL_USERNAME != ''
+              if: steps.check.outputs.should_notify == 'true' && steps.notify.outputs.issue_url != ''
               env:
                   GH_TOKEN: ${{ github.token }}
                   SIGNATURE: ${{ steps.upstream.outputs.signature }}
@@ -264,6 +278,7 @@ jobs:
                   REL_URL: ${{ steps.upstream.outputs.rel_url }}
                   SHA: ${{ steps.upstream.outputs.sha }}
                   FILE_SHA: ${{ steps.state.outputs.file_sha }}
+                  ISSUE_URL: ${{ steps.notify.outputs.issue_url }}
               run: |
                   set -euo pipefail
 
@@ -282,8 +297,9 @@ jobs:
                     --arg rel_tag "$REL_TAG" \
                     --arg rel_url "$REL_URL" \
                     --arg sha "$SHA" \
-                    --arg checked_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-                    '{signature: $signature, release_tag: $rel_tag, release_url: $rel_url, main_sha: $sha, notified_at: $checked_at}')
+                    --arg issue_url "$ISSUE_URL" \
+                    --arg notified_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                    '{signature: $signature, release_tag: $rel_tag, release_url: $rel_url, main_sha: $sha, issue_url: $issue_url, notified_at: $notified_at}')
 
                   content=$(printf '%s\n' "$payload" | base64 -w0)
 
@@ -309,6 +325,7 @@ jobs:
                   REASON: ${{ steps.check.outputs.reason }}
                   REL_TAG: ${{ steps.upstream.outputs.rel_tag }}
                   SHA_SHORT: ${{ steps.upstream.outputs.sha_short }}
+                  ISSUE_URL: ${{ steps.notify.outputs.issue_url }}
               run: |
                   {
                     echo "### 上游更新检查"
@@ -317,6 +334,7 @@ jobs:
                     echo "| --- | --- |"
                     echo "| 上游 release | \`${REL_TAG:-无}\` |"
                     echo "| 上游 main HEAD | \`${SHA_SHORT}\` |"
-                    echo "| 是否发送提醒 | ${SHOULD_NOTIFY} |"
+                    echo "| 是否创建提醒 | ${SHOULD_NOTIFY} |"
                     echo "| 原因 | ${REASON} |"
+                    echo "| 提醒 issue | ${ISSUE_URL:-无} |"
                   } >> "$GITHUB_STEP_SUMMARY"
