@@ -36,7 +36,19 @@ try {
 
     $updatedContent | Set-Content -Path 'pubspec.yaml' -Encoding UTF8
 
-    $buildTime = [int]([DateTimeOffset]::Now.ToUnixTimeSeconds())
+    # pili.time 用于应用内更新判断：Update.checkUpdate 比较
+    #   BuildConfig.buildTime >= release.created_at
+    # 成立就认为「已是最新」。
+    #
+    # 原先取「构建开始时刻」，但 release 的 created_at 是构建结束后才生成的，
+    # 必然晚于构建开始时刻，于是刚装上新包仍会被提示「发现新版本」，
+    # 点下载拿到的还是同一个包。
+    #
+    # 改为取本次构建 commit 的提交时间：它稳定、可复现，且早于 release 创建时间，
+    # 因此新包装好后 buildTime >= created_at 成立，不会误报。
+    $buildTime = [int][DateTimeOffset]::Parse(
+        (git show -s --format=%cI HEAD).Trim()
+    ).ToUnixTimeSeconds()
 
     $data = @{
         'pili.name' = $versionName

@@ -35,9 +35,26 @@ abstract final class Update {
         return;
       }
       final data = res.data[0];
+
+      // 判断是否需要更新。
+      //
+      // 原先只看时间：BuildConfig.buildTime >= release.created_at 就认为已是最新。
+      // 但 release 的 created_at 是构建结束后才生成的，必然晚于构建时写入的
+      // buildTime，于是刚装上新包仍会被提示「发现新版本」，点下载还是同一个包。
+      //
+      // 改为优先比较版本号：release 的 tag_name 与本机 versionName 相同即视为最新。
+      // 只有在版本号无法比较时，才退回按时间判断。
+      final String latestTag = '${data['tag_name'] ?? ''}'.trim();
+      final String currentVer = BuildConfig.versionName.trim();
+      final bool? newerByVersion = _isNewerVersion(latestTag, currentVer);
       final int latest =
           DateTime.parse(data['created_at']).millisecondsSinceEpoch ~/ 1000;
-      if (BuildConfig.buildTime >= latest) {
+
+      final bool upToDate = newerByVersion != null
+          ? !newerByVersion
+          : BuildConfig.buildTime >= latest;
+
+      if (upToDate) {
         if (!isAuto) {
           SmartDialog.showToast('已是最新版本');
         }
@@ -113,6 +130,35 @@ abstract final class Update {
     } catch (e) {
       if (kDebugMode) debugPrint('failed to check update: $e');
     }
+  }
+
+  // 比较版本号，返回 release 是否比本机新。
+  //
+  // 本机 versionName 在 Android 上形如 2.2.1-30915e46c，release 的 tag 形如 2.2.1，
+  // 因此只取数字段（x.y.z）逐段比较，忽略 -commitHash 这类后缀。
+  // 版本号必须以数字开头（允许 v 前缀），像 release23 这类非版本 tag 不参与比较，
+  // 返回 null，由调用方退回按时间判断。
+  static bool? _isNewerVersion(String latest, String current) {
+    final RegExp re = RegExp(r'^[vV]?(\d+(?:\.\d+)*)$');
+    // 去掉 -xxx 后缀再匹配，例如 2.2.1-30915e46c -> 2.2.1
+    final String lClean = latest.split('-').first.trim();
+    final String cClean = current.split('-').first.trim();
+    final Match? lm = re.firstMatch(lClean);
+    final Match? cm = re.firstMatch(cClean);
+    if (lm == null || cm == null) return null;
+
+    List<int> parse(String s) =>
+        s.split('.').map((e) => int.tryParse(e) ?? 0).toList();
+
+    final List<int> l = parse(lm.group(1)!);
+    final List<int> c = parse(cm.group(1)!);
+    final int len = l.length > c.length ? l.length : c.length;
+    for (int i = 0; i < len; i++) {
+      final int lv = i < l.length ? l[i] : 0;
+      final int cv = i < c.length ? c[i] : 0;
+      if (lv != cv) return lv > cv;
+    }
+    return false; // 版本号相同：不是新版本
   }
 
   // 下载适用于当前系统的安装包
