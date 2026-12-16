@@ -1,5 +1,8 @@
 name: 版本检测
 
+# 运行列表里显示「版本检测」，避免和 Build 的运行混在一起看不出层次。
+run-name: 版本检测
+
 # 上游合并后 pubspec.yaml 的 version 变化时，自动派发 Build 工作流并带上版本号。
 #
 # 为什么要拆成两个 workflow：
@@ -87,23 +90,41 @@ jobs:
             - name: 派发构建
               if: steps.detect.outputs.changed == 'true'
               env:
-                  GH_TOKEN: ${{ github.token }}
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
                   VER: ${{ steps.detect.outputs.version }}
                   REPO: ${{ github.repository }}
+                  REF_NAME: ${{ github.ref_name }}
               run: |
                   set -euo pipefail
 
-                  echo "派发 Build，版本号 v${VER}"
+                  # 直接调 dispatch 接口，显式指定 ref 和 inputs。
+                  # 用 curl 而不是 gh workflow run，是为了让传入的字段一目了然，
+                  # 也便于在日志里核对实际发送的 payload。
+                  payload=$(jq -n \
+                    --arg ref "$REF_NAME" \
+                    --arg tag "$VER" \
+                    '{
+                      ref: $ref,
+                      inputs: {
+                        tag: $tag,
+                        build_android: "true",
+                        build_win_x64: "true",
+                        build_ios: "false",
+                        build_mac: "false",
+                        build_linux_x64: "false"
+                      }
+                    }')
 
-                  gh workflow run build.yml --repo "$REPO" --ref main \
-                    -f tag="$VER" \
-                    -f build_android=true \
-                    -f build_win_x64=true \
-                    -f build_ios=false \
-                    -f build_mac=false \
-                    -f build_linux_x64=false
+                  echo "发送 payload：$payload"
 
-                  echo "已派发：v${VER}（只构建 Android 与 Windows）"
+                  curl -fsSL -X POST \
+                    -H "Authorization: Bearer $GH_TOKEN" \
+                    -H "Accept: application/vnd.github+json" \
+                    -H "X-GitHub-Api-Version: 2022-11-28" \
+                    "https://api.github.com/repos/${REPO}/actions/workflows/build.yml/dispatches" \
+                    -d "$payload"
+
+                  echo "已派发 Build，运行标题将为「构建 v${VER}」"
 
             - name: 汇总
               if: always()
