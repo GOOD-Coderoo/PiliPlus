@@ -214,11 +214,12 @@ jobs:
         shell: bash
 
       - name: Release
-        if: ${{ github.event.inputs.tag != '' }}
+        # 用 inputs.tag：push 触发时 github.event.inputs 里没有 tag
+        if: ${{ inputs.tag != '' }}
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ github.event.inputs.tag }}
-          name: ${{ github.event.inputs.tag }}
+          tag_name: ${{ inputs.tag }}
+          name: ${{ inputs.tag }}
           files: |
             PiliPlus_linux_*.tar.gz
             PiliPlus_linux_*.deb
