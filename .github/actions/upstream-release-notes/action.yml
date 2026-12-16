@@ -66,7 +66,8 @@ runs:
           body="> 上游 [${UPSTREAM_REPO}](https://github.com/${UPSTREAM_REPO}) 没有 tag \`${TAG}\` 的 Release 说明，本版本为 fork 自行构建。"
         fi
 
-        printf '%s\n' "$body" > "$OUTPUT_FILE"
+        # 不加末尾换行，保证写入内容与上游 release body 逐字节一致
+        printf '%s' "$body" > "$OUTPUT_FILE"
 
         echo "found=${found}" >> "$GITHUB_OUTPUT"
         echo "body_path=${OUTPUT_FILE}" >> "$GITHUB_OUTPUT"
