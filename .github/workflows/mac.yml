@@ -46,6 +46,14 @@ jobs:
       - name: Rename DMG
         run: mv PiliPlus*.dmg PiliPlus_macos_${{ env.version }}.dmg
 
+      - name: 读取上游版本说明
+        if: ${{ inputs.tag != '' }}
+        id: upstream_notes
+        uses: ./.github/actions/upstream-release-notes
+        with:
+          tag: ${{ inputs.tag }}
+          token: ${{ github.token }}
+
       - name: Release
         # 用 inputs.tag：push 触发时 github.event.inputs 里没有 tag
         if: ${{ inputs.tag != '' }}
@@ -53,6 +61,7 @@ jobs:
         with:
           tag_name: ${{ inputs.tag }}
           name: ${{ inputs.tag }}
+          body_path: ${{ steps.upstream_notes.outputs.body_path }}
           files: |
             PiliPlus_macos_*.dmg
 

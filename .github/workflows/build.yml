@@ -214,12 +214,21 @@ jobs:
                   done
               shell: bash
 
+            - name: 读取上游版本说明
+              if: ${{ needs.detect.outputs.tag != '' }}
+              id: upstream_notes
+              uses: ./.github/actions/upstream-release-notes
+              with:
+                  tag: ${{ needs.detect.outputs.tag }}
+                  token: ${{ github.token }}
+
             - name: Release
               if: ${{ needs.detect.outputs.tag != '' }}
               uses: softprops/action-gh-release@v3
               with:
                   tag_name: ${{ needs.detect.outputs.tag }}
                   name: ${{ needs.detect.outputs.tag }}
+                  body_path: ${{ steps.upstream_notes.outputs.body_path }}
                   files: PiliPlus_android_*.apk
 
             - name: 上传

@@ -1,0 +1,78 @@
+name: Upstream Release Notes
+description: 读取上游仓库同名 tag 的 Release 说明（body），写入文件供 softprops/action-gh-release 使用
+
+# 为什么单独抽成一个 action：
+#   本仓库有 5 个 workflow 各自调用 softprops/action-gh-release 发布（Android 在
+#   build.yml，Windows / macOS / Linux / iOS 在各自的复用 workflow 里）。
+#   把「从上游读取说明」的逻辑收在这里，各平台发布时都用同一份说明，避免漂移。
+#
+# 说明来源：上游 bggRGjQaUbCoE/PiliPlus 的 releases/tags/<tag> 的 body 字段。
+#   - 上游有同名 tag 且说明非空 -> 原样复制，与上游一致
+#   - 上游没有同名 tag 或说明为空（例如 fork 自己的发布）-> 写入一句默认说明
+
+inputs:
+  tag:
+    description: 本次发布的 tag
+    required: true
+  upstream_repo:
+    description: 上游仓库（owner/name）
+    required: false
+    default: bggRGjQaUbCoE/PiliPlus
+  token:
+    description: GitHub token（需要读取公开仓库 release 的权限）
+    required: true
+  output_file:
+    description: 说明写入的文件路径（相对仓库根目录）
+    required: false
+    default: upstream-release-body.md
+
+outputs:
+  body_path:
+    description: 说明文件路径，可直接传给 action-gh-release 的 body_path
+    value: ${{ steps.fetch.outputs.body_path }}
+  found:
+    description: 是否从上游找到了同名 tag 的 Release 说明
+    value: ${{ steps.fetch.outputs.found }}
+
+runs:
+  using: composite
+  steps:
+    - id: fetch
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        TAG: ${{ inputs.tag }}
+        UPSTREAM_REPO: ${{ inputs.upstream_repo }}
+        OUTPUT_FILE: ${{ inputs.output_file }}
+      run: |
+        set -euo pipefail
+
+        body=""
+        found="false"
+
+        if [ -n "$TAG" ]; then
+          # 上游没有该 tag 时 gh 退出码非 0，但仍会把 404 错误 JSON 打到 stdout，
+          # 所以失败时必须显式清空 body，否则会把错误 JSON 当成版本说明发出去。
+          if ! body=$(gh api "repos/${UPSTREAM_REPO}/releases/tags/${TAG}" \
+              --jq '.body // ""' 2>/dev/null); then
+            body=""
+          fi
+          if [ -n "$body" ]; then
+            found="true"
+          fi
+        fi
+
+        if [ -z "$body" ]; then
+          body="> 上游 [${UPSTREAM_REPO}](https://github.com/${UPSTREAM_REPO}) 没有 tag \`${TAG}\` 的 Release 说明，本版本为 fork 自行构建。"
+        fi
+
+        printf '%s\n' "$body" > "$OUTPUT_FILE"
+
+        echo "found=${found}" >> "$GITHUB_OUTPUT"
+        echo "body_path=${OUTPUT_FILE}" >> "$GITHUB_OUTPUT"
+
+        if [ "$found" = "true" ]; then
+          echo "已从上游读取 ${TAG} 的版本说明（$(printf '%s' "$body" | wc -c | tr -d ' ') 字节）"
+        else
+          echo "上游 ${UPSTREAM_REPO} 没有 ${TAG} 的版本说明，使用默认说明"
+        fi
