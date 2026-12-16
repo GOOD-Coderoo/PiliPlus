@@ -1,0 +1,124 @@
+name: 版本检测
+
+# 上游合并后 pubspec.yaml 的 version 变化时，自动派发 Build 工作流并带上版本号。
+#
+# 为什么要拆成两个 workflow：
+#   workflow 的 run-name 只能引用 github / inputs 上下文，读不到 pubspec.yaml
+#   的文件内容，所以 push 触发的运行标题拿不到版本号。这里先把版本号算出来，
+#   再通过 workflow_dispatch 派发 Build，把版本号作为 input 传过去，
+#   Build 的 run-name 就能显示成「构建 v2.2.2」。
+#
+# 派发用的是 GITHUB_TOKEN。按 GitHub 文档，GITHUB_TOKEN 触发的事件默认不会
+# 产生新的运行，但 workflow_dispatch 是明确例外，所以这里能正常触发。
+
+on:
+    push:
+        branches:
+            - main
+        paths:
+            - "pubspec.yaml"
+
+    workflow_dispatch:
+
+permissions:
+    contents: read
+    # 派发 build.yml 需要 actions: write
+    actions: write
+
+# 连续两次版本变更时排队执行，避免同时派发两个构建
+concurrency:
+    group: version-check
+    cancel-in-progress: false
+
+jobs:
+    check:
+        name: 检测版本变化
+        runs-on: ubuntu-latest
+        steps:
+            - name: 代码迁出
+              uses: actions/checkout@v7
+              with:
+                  fetch-depth: 0
+
+            - name: 比对 pubspec.yaml 的版本号
+              id: detect
+              env:
+                  BEFORE: ${{ github.event.before }}
+                  EVENT: ${{ github.event_name }}
+              run: |
+                  set -euo pipefail
+
+                  # 取某个 commit 里 pubspec.yaml 的版本号（去掉 +build 后缀）
+                  ver_of() {
+                    git show "$1:pubspec.yaml" 2>/dev/null \
+                      | sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9.]+).*/\1/p' \
+                      | head -n1
+                  }
+
+                  NEW=$(ver_of HEAD)
+                  OLD=""
+
+                  # 手动触发时没有 before，直接按「需要构建」处理
+                  if [ "$EVENT" = "push" ] && [ -n "${BEFORE:-}" ] \
+                     && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+                     && git cat-file -e "${BEFORE}:pubspec.yaml" 2>/dev/null; then
+                    OLD=$(ver_of "$BEFORE")
+                  fi
+
+                  echo "推送前版本：${OLD:-（无）}"
+                  echo "推送后版本：${NEW:-（无）}"
+
+                  if [ -z "$NEW" ]; then
+                    echo "::error::未能从 pubspec.yaml 解析出版本号"
+                    exit 1
+                  fi
+
+                  # 版本号没变（例如只升级了依赖）就不派发构建
+                  if [ -n "$OLD" ] && [ "$OLD" = "$NEW" ]; then
+                    echo "changed=false" >> "$GITHUB_OUTPUT"
+                    echo "版本号未变化，不触发构建"
+                    exit 0
+                  fi
+
+                  echo "changed=true" >> "$GITHUB_OUTPUT"
+                  echo "version=${NEW}" >> "$GITHUB_OUTPUT"
+                  echo "::notice::检测到版本变更 ${OLD:-（无）} -> ${NEW}"
+
+            - name: 派发构建
+              if: steps.detect.outputs.changed == 'true'
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  VER: ${{ steps.detect.outputs.version }}
+                  REPO: ${{ github.repository }}
+              run: |
+                  set -euo pipefail
+
+                  echo "派发 Build，版本号 v${VER}"
+
+                  gh workflow run build.yml --repo "$REPO" --ref main \
+                    -f tag="$VER" \
+                    -f build_android=true \
+                    -f build_win_x64=true \
+                    -f build_ios=false \
+                    -f build_mac=false \
+                    -f build_linux_x64=false
+
+                  echo "已派发：v${VER}（只构建 Android 与 Windows）"
+
+            - name: 汇总
+              if: always()
+              env:
+                  CHANGED: ${{ steps.detect.outputs.changed }}
+                  VER: ${{ steps.detect.outputs.version }}
+              run: |
+                  {
+                    echo "### 版本检测"
+                    echo ""
+                    if [ "${CHANGED}" = "true" ]; then
+                      echo "检测到版本变更 \`v${VER}\`，已派发 Build 工作流。"
+                      echo ""
+                      echo "构建运行的标题会是「构建 v${VER}」。"
+                    else
+                      echo "版本号未变化，未触发构建。"
+                    fi
+                  } >> "$GITHUB_STEP_SUMMARY"

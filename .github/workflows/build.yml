@@ -1,15 +1,14 @@
 name: Build
 
-on:
-    # 版本号变化时自动构建并发布。
-    # 只在 pubspec.yaml 变更的推送里触发，再比对 version 行是否真的变了，
-    # 因此升级依赖等只改 pubspec 其他位置的提交不会误触发发布。
-    push:
-        branches:
-            - main
-        paths:
-            - "pubspec.yaml"
+# 运行标题带上版本号，便于在 Actions 列表里区分每次发布。
+# 只对带 tag 的运行显示版本；手动触发且未填 tag 时显示「手动构建」。
+run-name: ${{ inputs.tag != '' && format('构建 v{0}', inputs.tag) || '手动构建' }}
 
+on:
+    # 自动发布由 version-check.yml 负责：它检测 pubspec.yaml 版本变化后，
+    # 用 workflow_dispatch 派发本工作流并传入版本号。
+    # 这样做的原因是 run-name 只能引用 github / inputs 上下文，
+    # push 触发时读不到 pubspec.yaml 里的版本号。
     # pull_request:
     #     types:
     #         - opened
@@ -62,29 +61,21 @@ concurrency:
     cancel-in-progress: false
 
 jobs:
-    # 判定本次要不要构建、发布用什么 tag。
-    #
-    # - workflow_dispatch：按手动输入的勾选项，tag 取输入值（可留空）
-    # - push：比对 pubspec.yaml 的 version 行，变了才构建并发布，
-    #         tag 用新版本号；版本号没变则所有构建任务跳过
+    # 统一把输入整理成下游 job 可用的 outputs。
+    # 自动发布由 version-check.yml 派发本工作流完成，这里只需透传输入。
     detect:
-        name: Detect version change
+        name: Resolve build inputs
         runs-on: ubuntu-latest
         outputs:
-            tag: ${{ steps.detect.outputs.tag }}
-            build_android: ${{ steps.detect.outputs.build_android }}
-            build_win_x64: ${{ steps.detect.outputs.build_win_x64 }}
-            build_mac: ${{ steps.detect.outputs.build_mac }}
-            build_linux_x64: ${{ steps.detect.outputs.build_linux_x64 }}
-            build_ios: ${{ steps.detect.outputs.build_ios }}
+            tag: ${{ steps.resolve.outputs.tag }}
+            build_android: ${{ steps.resolve.outputs.build_android }}
+            build_win_x64: ${{ steps.resolve.outputs.build_win_x64 }}
+            build_mac: ${{ steps.resolve.outputs.build_mac }}
+            build_linux_x64: ${{ steps.resolve.outputs.build_linux_x64 }}
+            build_ios: ${{ steps.resolve.outputs.build_ios }}
         steps:
-            - name: 代码迁出
-              uses: actions/checkout@v7
-              with:
-                  fetch-depth: 0
-
-            - name: 判定是否版本变更
-              id: detect
+            - name: 整理输入
+              id: resolve
               env:
                   EVENT: ${{ github.event_name }}
                   IN_TAG: ${{ github.event.inputs.tag }}
@@ -93,33 +84,14 @@ jobs:
                   IN_MAC: ${{ github.event.inputs.build_mac }}
                   IN_LINUX: ${{ github.event.inputs.build_linux_x64 }}
                   IN_IOS: ${{ github.event.inputs.build_ios }}
-                  BEFORE: ${{ github.event.before }}
               run: |
                   set -euo pipefail
 
                   emit() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
 
-                  # 取某个 commit 里 pubspec.yaml 的版本号（去掉 +build 后缀）
-                  ver_of() {
-                    git show "$1:pubspec.yaml" 2>/dev/null \
-                      | sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9.]+).*/\1/p' \
-                      | head -n1
-                  }
-
-                  if [ "$EVENT" = "workflow_dispatch" ]; then
-                    echo "手动触发，按输入决定构建平台"
-                    emit tag "${IN_TAG}"
-                    emit build_android "${IN_ANDROID}"
-                    emit build_win_x64 "${IN_WIN}"
-                    emit build_mac "${IN_MAC}"
-                    emit build_linux_x64 "${IN_LINUX}"
-                    emit build_ios "${IN_IOS}"
-                    exit 0
-                  fi
-
-                  if [ "$EVENT" != "push" ]; then
-                    # 其他事件（如 pull_request）只出 Android 开发包，不发布
-                    echo "事件 ${EVENT}：只构建 Android 开发包，不发布"
+                  if [ "$EVENT" = "pull_request" ]; then
+                    # PR 只出 Android 开发包，不发布
+                    echo "PR 事件：只构建 Android 开发包，不发布"
                     emit tag ""
                     emit build_android "true"
                     emit build_win_x64 "false"
@@ -129,46 +101,14 @@ jobs:
                     exit 0
                   fi
 
-                  NEW_VER=$(ver_of HEAD)
-                  OLD_VER=""
-                  # 新分支或被 force push 时 BEFORE 可能是全 0 或不存在
-                  if [ -n "${BEFORE}" ] && git cat-file -e "${BEFORE}:pubspec.yaml" 2>/dev/null; then
-                    OLD_VER=$(ver_of "${BEFORE}")
-                  fi
+                  echo "手动/派发触发，tag=${IN_TAG:-（空）}"
+                  emit tag "${IN_TAG}"
+                  emit build_android "${IN_ANDROID}"
+                  emit build_win_x64 "${IN_WIN}"
+                  emit build_mac "${IN_MAC}"
+                  emit build_linux_x64 "${IN_LINUX}"
+                  emit build_ios "${IN_IOS}"
 
-                  echo "推送前版本：${OLD_VER:-（无）}"
-                  echo "推送后版本：${NEW_VER:-（无）}"
-
-                  if [ -z "$NEW_VER" ]; then
-                    echo "::error::未能从 pubspec.yaml 解析出版本号"
-                    exit 1
-                  fi
-
-                  if [ -n "$OLD_VER" ] && [ "$NEW_VER" = "$OLD_VER" ]; then
-                    echo "版本号未变化（${NEW_VER}），不构建、不发布"
-                    emit tag ""
-                    emit build_android "false"
-                    emit build_win_x64 "false"
-                    emit build_mac "false"
-                    emit build_linux_x64 "false"
-                    emit build_ios "false"
-                    exit 0
-                  fi
-
-                  # 版本号变化：自动构建并发布。
-                  # 默认只出已验证可用的 Android 与 Windows；
-                  # mac / linux / ios 需要时手动触发 workflow 勾选。
-                  echo "::notice::检测到版本变更 ${OLD_VER:-（无）} -> ${NEW_VER}，将自动构建并发布"
-                  emit tag "${NEW_VER}"
-                  emit build_android "true"
-                  emit build_win_x64 "true"
-                  emit build_mac "false"
-                  emit build_linux_x64 "false"
-                  emit build_ios "false"
-
-    # 指定 tag 重新构建前，先删掉同名的旧 release 与 tag，
-    # 避免 softprops/action-gh-release 往旧 release 上追加资源造成冲突。
-    # 没有 tag（手动触发时留空、或版本号未变化）时整个任务跳过。
     cleanup:
         needs: [detect]
         if: ${{ needs.detect.outputs.tag != '' }}
